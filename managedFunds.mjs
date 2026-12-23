@@ -346,6 +346,7 @@ export function reconcileManagedProject(stateSource, previous, proposed, actor, 
   for (const collection of ['quotes', 'purchaseOrders']) {
     for (const old of previous[collection] || []) if (!(project[collection] || []).some(item => item.id === old.id)) fail('Managed Funds quotes and POs cannot be deleted. Preserve the document and record a cancellation or adjustment.')
   }
+  const approvals = new Map()
   for (const quote of project.quotes || []) {
     const old = (previous.quotes || []).find(q => q.id === quote.id)
     const action = state.actions.find(a => a.id === quote.actionId || a.quoteIds.includes(quote.id))
@@ -355,16 +356,31 @@ export function reconcileManagedProject(stateSource, previous, proposed, actor, 
     quote.actionId = action.id; quote.actionNumber = action.number
     if (!action.quoteIds.includes(quote.id)) action.quoteIds.push(quote.id)
     if (old && old.status !== quote.status) requirePermission(actor,'approve')
-    if (quote.status === 'Customer Approved') {
-      if (!old || old.status !== quote.status || quoteCustomerTotal(old) !== quoteCustomerTotal(quote)) requirePermission(actor, 'approve')
-      if (!['Approved', 'In Progress', 'Complete'].includes(action.status)) fail('Approve and commit funding on the Action before customer quote approval.')
+    if (quote.status === 'Customer Approved' &&
+        (old?.status !== quote.status || quoteCustomerTotal(old) !== quoteCustomerTotal(quote))) {
+      requirePermission(actor, 'approve')
+      if (!approvals.has(action.id)) approvals.set(action.id, [])
+      approvals.get(action.id).push(quote.quoteNumber || quote.id)
     }
     if (!same(old, quote)) audit(state, ctx, 'Quote update', quote.id, old || null, quote, 'Existing Atlas quoting workflow')
   }
   for (const action of state.actions) {
     const approvedTotal = (project.quotes || []).filter(q => q.actionId === action.id && q.status === 'Customer Approved').reduce((n, q) => n + quoteCustomerTotal(q), 0)
     const t = actionFinancials(state, action.id)
-    if (approvedTotal > t.committed || approvedTotal > t.billAmount) fail(`${action.number}: approved quotes exceed the committed or bill amount. Update the Action authorization and approval first.`, 409)
+    // Reconcile once per changed Action after resolving every quote's linkage.
+    // Existing manual commitments and billing are floors, never released here.
+    if (approvals.has(action.id)) {
+      amount(approvedTotal)
+      const committed = Math.max(0, approvedTotal - t.committed)
+      const billAmount = Math.max(0, approvedTotal - t.billAmount)
+      fundingCheck(state, ctx, committed)
+      const before = clone(action)
+      action.authorizedAmount = Math.max(action.authorizedAmount, approvedTotal)
+      if (['Draft', 'Pending Approval'].includes(action.status)) action.status = 'Approved'
+      const reason = 'Customer approval of ' + approvals.get(action.id).join(', ')
+      if (committed || billAmount) post(state, ctx, { kind: 'Quote Approval', actionId: action.id, committed, billAmount, reason })
+      if (!same(before, action)) audit(state, ctx, 'Approve Action from quote', action.id, before, action, reason)
+    } else if (approvedTotal > t.committed || approvedTotal > t.billAmount) fail(`${action.number}: approved quotes exceed the committed or bill amount. Update the Action authorization and approval first.`, 409)
   }
   const financiallyChangedActions = new Set()
   for (const po of project.purchaseOrders || []) {

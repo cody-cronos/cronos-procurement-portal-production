@@ -225,3 +225,45 @@ test('completed material and expense actions accept late costs without reopening
   }
 })
 
+
+function approvalFixture(bill, commitment) {
+  let { state, project } = initializeManagedFunds(base(), admin)
+  let id
+  ;[state,id] = create(state, 'Purchase Material', 'White Noise Rack', bill)
+  if (commitment > bill) state = run(state,'edit',{authorizedAmount:cents(commitment),reason:'Increase authorization only'},id)
+  if (commitment !== undefined) state = approved(state,id,commitment)
+  const quote = { id:'q7', quoteNumber:'26-087-Q-007', actionId:id, status:'Quoted', lines:[{ quantity:2, unitCost:40 }], shippingCost:8.90, contractFeeEnabled:true }
+  ;({state,project} = reconcileManagedProject(state,project,{...project,quotes:[quote]},admin))
+  const proposed = structuredClone(project)
+  proposed.quotes[0].status = 'Customer Approved'
+  return {state,project,proposed,id}
+}
+
+test('approval funds draft and partially funded Actions without duplicating existing balances',()=>{
+  for (const [bill,commitment] of [[0,undefined],[60,40],[120,40],[60,100]]) {
+    const {state,project,proposed,id} = approvalFixture(bill,commitment)
+    const result = reconcileManagedProject(state,project,proposed,admin)
+    const t = actionFinancials(result.state,id)
+    assert.equal(result.state.actions[0].status,'Approved')
+    assert.equal(t.committed,cents(100))
+    assert.equal(t.billAmount,cents(Math.max(bill,100)))
+    assert.equal(result.state.actions[0].authorizedAmount,cents(Math.max(bill,100)))
+    assert.equal(financialSummary(result.state).available,cents(999900))
+    const replay = reconcileManagedProject(result.state,result.project,result.project,admin)
+    assert.deepEqual(replay.state,result.state)
+    const next = structuredClone(result.project)
+    next.quotes.push({...next.quotes[0],id:'q8',quoteNumber:'Q8'})
+    const second = reconcileManagedProject(result.state,result.project,next,admin)
+    assert.equal(actionFinancials(second.state,id).committed,cents(200))
+    assert.equal(second.state.transactions.at(-1).committed,cents(100))
+  }
+})
+
+test('approval cannot bypass permission or project funding checks and never partially saves',()=>{
+  const {state,project,proposed} = approvalFixture(0)
+  const before = structuredClone({state,project})
+  assert.throws(()=>reconcileManagedProject(state,project,proposed,{id:'sales',role:'sales'}),e=>e.status===403)
+  proposed.quotes[0].lines[0].unitCost = 600000
+  assert.throws(()=>reconcileManagedProject(state,project,proposed,admin),e=>e.status===409 && e.details.projectedRemainingBalance<0)
+  assert.deepEqual({state,project},before)
+})
